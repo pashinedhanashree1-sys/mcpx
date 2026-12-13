@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -228,5 +231,101 @@ func TestErrLineSanitizes(t *testing.T) {
 	got := errLine(errors.New("reading /x/evil\x1b[31m\x1b]0;pwned\x07\u202E\n.json: boom"))
 	if got != `mcpx scan: reading /x/evil\u{202E} .json: boom` {
 		t.Errorf("errLine = %q", got)
+	}
+}
+
+func TestRunScanHTTPErrorRedactsSecret(t *testing.T) {
+	const secret = "SECRETVALUE"
+
+	for _, status := range []int{
+		http.StatusUnauthorized,
+		http.StatusBadRequest,
+	} {
+		for _, echoHeader := range []bool{false, true} {
+			name := "static-body"
+			if echoHeader {
+				name = "echo-header"
+			}
+
+			t.Run(fmt.Sprintf("%d/%s", status, name), func(t *testing.T) {
+				server := httptest.NewServer(http.HandlerFunc(
+					func(w http.ResponseWriter, r *http.Request) {
+						token := r.Header.Get("Authorization")
+
+						if token != "Bearer "+secret {
+							t.Errorf("unexpected Authorization header")
+						}
+
+						w.WriteHeader(status)
+
+						if echoHeader {
+							fmt.Fprint(w, "invalid token: "+token)
+						} else {
+							fmt.Fprint(w, "invalid token: Bearer "+secret)
+						}
+					},
+				))
+				defer server.Close()
+
+				cfg := filepath.Join(t.TempDir(), "mcp.json")
+
+				conf, err := json.Marshal(map[string]any{
+					"mcpServers": map[string]any{
+						"test-server": map[string]any{
+							"url": server.URL,
+							"headers": map[string]string{
+								"Authorization": "Bearer " + secret,
+							},
+						},
+					},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				if err := os.WriteFile(cfg, conf, 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				cases := []struct {
+					name string
+					args []string
+				}{
+					{"text", []string{cfg}},
+					{"json", []string{"--format", "json", cfg}},
+					{"verbose", []string{"-v", cfg}},
+				}
+
+				for _, tc := range cases {
+					t.Run(tc.name, func(t *testing.T) {
+						var out, errOut bytes.Buffer
+
+						code := runScan(tc.args, &out, &errOut)
+
+						if code != scanExitError {
+							t.Errorf("exit = %d, want %d", code, scanExitError)
+						}
+
+						want := "HTTP 400: invalid token: REDACTED"
+
+						if status == http.StatusUnauthorized {
+							want = "HTTP 401: server requires authentication"
+						}
+
+						if !strings.Contains(out.String(), want) {
+							t.Errorf("expected error message %q in report", want)
+						}
+
+						if strings.Contains(out.String(), secret) {
+							t.Error("secret leaked in stdout")
+						}
+
+						if strings.Contains(errOut.String(), secret) {
+							t.Error("secret leaked in stderr")
+						}
+					})
+				}
+			})
+		}
 	}
 }
