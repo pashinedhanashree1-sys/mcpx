@@ -240,6 +240,7 @@ func TestRunScanHTTPErrorRedactsSecret(t *testing.T) {
 	for _, status := range []int{
 		http.StatusUnauthorized,
 		http.StatusBadRequest,
+		http.StatusForbidden,
 	} {
 		for _, echoHeader := range []bool{false, true} {
 			name := "static-body"
@@ -308,8 +309,12 @@ func TestRunScanHTTPErrorRedactsSecret(t *testing.T) {
 
 						want := "HTTP 400: invalid token: REDACTED"
 
-						if status == http.StatusUnauthorized {
-							want = "HTTP 401: server requires authentication"
+						if status == http.StatusUnauthorized ||
+							status == http.StatusForbidden {
+							want = fmt.Sprintf(
+								"HTTP %d: server requires authentication",
+								status,
+							)
 						}
 
 						if !strings.Contains(out.String(), want) {
